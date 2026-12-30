@@ -1,5 +1,9 @@
-# Local development environment and machine-specific tooling
-/.dev/
+# Local development environment and machine-specific tooling.
+# Track the portable bootstrap scripts/docs under .dev/; ignore downloaded
+# toolchains, caches, logs, temporary files, and local configuration.
+/.dev/*
+!/.dev/scripts/
+!/.dev/README.md
 
 # Native dependency build: generated sources/artifacts + local toolchain overrides
 # (generate with scripts/native/build-native.sh; pinned inputs are committed)

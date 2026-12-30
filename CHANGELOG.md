@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+- Speaker mode now suspends instead of stopping on permanent audio-focus loss:
+  audible output stops immediately, the audio pipeline and wake/Wi-Fi locks are
+  released while the notification stays alive, and playback resumes
+  automatically when competing audio finishes.
+- Long speaker interruptions release the receiver after 30 seconds and paced
+  pause draining avoids unnecessary audio output work.
+- Added a compact statistics panel for session status, elapsed time, audio
+  format, and sent/received audio data.
+- Improved background reliability and efficiency with shared bounded wake and
+  Wi-Fi locks, API-aware Wi-Fi lock selection, reduced audio allocations, tuned
+  audio thread priorities, and frame-aligned speaker buffering.
+- Added unit tests and an optional isolated local toolchain bootstrap under
+  `.dev/`.
+
 ## 0.2.0
 
 - Added Speaker mode: receive a Roc `rtp+rs8m` stream from a PC and play it

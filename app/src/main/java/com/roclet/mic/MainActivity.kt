@@ -14,7 +14,10 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -46,6 +49,16 @@ class MainActivity : AppCompatActivity() {
     private var serviceReady = false
     private var micBinder: MicSenderService.LocalBinder? = null
     private var speakerBinder: SpeakerReceiverService.LocalBinder? = null
+
+    private val statsHandler = Handler(Looper.getMainLooper())
+    private var statsTickerActive = false
+    private val statsTicker = object : Runnable {
+        override fun run() {
+            if (!statsTickerActive) return
+            updateStats()
+            statsHandler.postDelayed(this, STATS_UPDATE_INTERVAL_MS)
+        }
+    }
 
     private val micStateListener = MicSenderService.StateListener { state, error ->
         if (currentMode == Mode.MIC) {
@@ -157,13 +170,26 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         bindSelectedService()
+        updateDestSummary()
+        statsTickerActive = true
+        statsHandler.removeCallbacks(statsTicker)
+        updateStats()
+        statsHandler.postDelayed(statsTicker, STATS_UPDATE_INTERVAL_MS)
     }
 
     override fun onStop() {
         super.onStop()
+        statsTickerActive = false
+        statsHandler.removeCallbacks(statsTicker)
         pendingAction = false
         pendingPermissionMode = null
         unbindSelectedService()
+    }
+
+    override fun onDestroy() {
+        statsTickerActive = false
+        statsHandler.removeCallbacks(statsTicker)
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -293,7 +319,8 @@ class MainActivity : AppCompatActivity() {
                 SpeakerReceiverService.State.ERROR -> requestStart()
 
                 SpeakerReceiverService.State.LISTENING,
-                SpeakerReceiverService.State.PAUSED -> requestStop()
+                SpeakerReceiverService.State.PAUSED,
+                SpeakerReceiverService.State.SUSPENDED -> requestStop()
 
                 SpeakerReceiverService.State.STARTING,
                 SpeakerReceiverService.State.STOPPING -> Unit
@@ -450,6 +477,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnMic.alpha = 1f
         updateModeControlEnabled()
         updateDestSummary()
+        updateStats()
     }
 
     private fun renderMic(state: MicSenderService.State, error: String?) {
@@ -498,6 +526,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnMic.alpha = if (binding.btnMic.isEnabled) 1f else DISABLED_ALPHA
         updateModeControlEnabled()
         updateDestSummary()
+        updateStats()
     }
 
     private fun renderSpeaker(state: SpeakerReceiverService.State, error: String?) {
@@ -534,6 +563,12 @@ class MainActivity : AppCompatActivity() {
                 binding.btnMic.contentDescription = getString(R.string.cd_stop_listening)
                 setStatus(R.string.state_paused, R.color.text_secondary)
             }
+            SpeakerReceiverService.State.SUSPENDED -> {
+                binding.btnMic.isEnabled = true
+                tintMic(R.color.mic_transitional)
+                binding.btnMic.contentDescription = getString(R.string.cd_stop_listening)
+                setStatus(R.string.state_suspended, R.color.text_secondary)
+            }
             SpeakerReceiverService.State.STOPPING -> {
                 binding.btnMic.isEnabled = false
                 tintMic(R.color.mic_transitional)
@@ -555,6 +590,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnMic.alpha = if (binding.btnMic.isEnabled) 1f else DISABLED_ALPHA
         updateModeControlEnabled()
         updateDestSummary()
+        updateStats()
     }
 
     private fun isBusy(): Boolean {
@@ -578,6 +614,7 @@ class MainActivity : AppCompatActivity() {
                 SpeakerReceiverService.State.STARTING,
                 SpeakerReceiverService.State.LISTENING,
                 SpeakerReceiverService.State.PAUSED,
+                SpeakerReceiverService.State.SUSPENDED,
                 SpeakerReceiverService.State.STOPPING -> true
             }
         }
@@ -704,6 +741,58 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateStats() {
+        val isMic = currentMode == Mode.MIC
+        val statusRes = if (isMic) {
+            when (micBinder?.state) {
+                null,
+                MicSenderService.State.STOPPED -> R.string.stats_status_stopped
+                MicSenderService.State.STARTING -> R.string.stats_status_starting
+                MicSenderService.State.STREAMING -> R.string.stats_status_active
+                MicSenderService.State.STOPPING -> R.string.stats_status_stopping
+                MicSenderService.State.ERROR -> R.string.stats_status_error
+            }
+        } else {
+            when (speakerBinder?.state) {
+                null,
+                SpeakerReceiverService.State.STOPPED -> R.string.stats_status_stopped
+                SpeakerReceiverService.State.STARTING -> R.string.stats_status_starting
+                SpeakerReceiverService.State.LISTENING -> R.string.stats_status_active
+                SpeakerReceiverService.State.PAUSED -> R.string.stats_status_interrupted
+                SpeakerReceiverService.State.SUSPENDED -> R.string.stats_status_suspended
+                SpeakerReceiverService.State.STOPPING -> R.string.stats_status_stopping
+                SpeakerReceiverService.State.ERROR -> R.string.stats_status_error
+            }
+        }
+        binding.tvStatStatus.setText(statusRes)
+        binding.tvStatAudio.setText(
+            if (isMic) R.string.stats_format_mic else R.string.stats_format_speaker
+        )
+        binding.tvStatDataLabel.setText(
+            if (isMic) R.string.stats_label_sent else R.string.stats_label_received
+        )
+
+        val sessionStart = if (isMic) {
+            micBinder?.sessionStartElapsedMs ?: 0L
+        } else {
+            speakerBinder?.sessionStartElapsedMs ?: 0L
+        }
+        if (sessionStart > 0L) {
+            binding.tvStatDuration.text = StatsFormat.formatDuration(
+                SystemClock.elapsedRealtime() - sessionStart
+            )
+            val bytes = if (isMic) {
+                micBinder?.bytesTransferred ?: 0L
+            } else {
+                speakerBinder?.bytesTransferred ?: 0L
+            }
+            binding.tvStatData.text = StatsFormat.formatBytes(bytes)
+        } else {
+            binding.tvStatDuration.setText(R.string.stats_unavailable)
+            binding.tvStatData.setText(R.string.stats_unavailable)
+        }
+    }
+
     private fun localWifiIpv4(): String? {
         val connectivityManager = getSystemService(ConnectivityManager::class.java) ?: return null
         val network = connectivityManager.activeNetwork ?: return null
@@ -775,5 +864,6 @@ class MainActivity : AppCompatActivity() {
         private const val MODE_SPEAKER = "speaker"
         private const val STATE_SETTINGS_EXPANDED = "settings_expanded"
         private const val DISABLED_ALPHA = 0.6f
+        private const val STATS_UPDATE_INTERVAL_MS = 1000L
     }
 }

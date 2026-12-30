@@ -12,15 +12,15 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.AudioTrack
-import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.CopyOnWriteArrayList
@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class SpeakerReceiverService : Service() {
 
     /** Lifecycle state of the receiving service, published to bound UI listeners. */
-    enum class State { STOPPED, STARTING, LISTENING, PAUSED, STOPPING, ERROR }
+    enum class State { STOPPED, STARTING, LISTENING, PAUSED, SUSPENDED, STOPPING, ERROR }
 
     /** Callback delivered on the main thread with the current state and last error. */
     fun interface StateListener {
@@ -47,17 +47,53 @@ class SpeakerReceiverService : Service() {
     @Volatile
     private var lastError: String? = null
 
+    @Volatile
+    private var sessionStartElapsedMs = 0L
+
+    @Volatile
+    private var bytesTransferred = 0L
+
     private val stateListeners = CopyOnWriteArrayList<StateListener>()
 
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    private var locks: AudioStreamLocks? = null
 
     private lateinit var audioManager: AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
     private var hasAudioFocus = false
+    private var focusGrantPending = false
+
+    private var sourcePort = RocAudioReceiver.DEFAULT_SOURCE_PORT
+    private var repairPort = RocAudioReceiver.DEFAULT_REPAIR_PORT
+
+    /** True when a prolonged transient-focus pause released the receiver and locks. */
+    private var suspendedPaused = false
+    /** True when focus was regained while a suspension was already in flight. */
+    private var pendingResume = false
+    /** True after permanent focus loss; waits for other apps' playback to stop. */
+    private var waitingForFocusRegain = false
+    private var resumeInProgress = false
+    private var playbackCallbackRegistered = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val suspendPausedRunnable = Runnable { suspendPausedPlayback() }
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         mainExecutor.execute { handleAudioFocusChange(change) }
+    }
+
+    /**
+     * Watches other apps' playback while suspended after a permanent focus loss.
+     * This is only consulted after Roclet's own AudioTrack has been released, so
+     * any active playback reported here belongs to another app. Roclet never
+     * re-registers it while its own track is alive, avoiding self-triggered resumes.
+     */
+    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            if (!waitingForFocusRegain || state != State.SUSPENDED || activeRun != null) return
+            if (configs != null && configs.isEmpty()) {
+                tryResumeAfterFocusLoss()
+            }
+        }
     }
 
     inner class LocalBinder : Binder() {
@@ -69,6 +105,12 @@ class SpeakerReceiverService : Service() {
 
         val lastError: String?
             get() = this@SpeakerReceiverService.lastError
+
+        val sessionStartElapsedMs: Long
+            get() = this@SpeakerReceiverService.sessionStartElapsedMs
+
+        val bytesTransferred: Long
+            get() = this@SpeakerReceiverService.bytesTransferred
 
         fun addStateListener(listener: StateListener) {
             if (!stateListeners.contains(listener)) {
@@ -102,15 +144,20 @@ class SpeakerReceiverService : Service() {
     private class PlaybackRun(
         val receiver: RocAudioReceiver,
         val track: AudioTrack,
-        val buffer: FloatArray
+        val buffer: FloatArray,
+        val pauseBuffer: FloatArray
     ) {
         @Volatile
         var cancelled = false
             private set
 
-        /** When set, received audio is drained but silence is written to the device. */
+        /** When set, received audio is drained and discarded and the track is paused. */
         @Volatile
         var paused = false
+
+        /** Set when a long pause should tear down the receiver and track to save power. */
+        @Volatile
+        var suspendRequested = false
 
         /** Human-readable reason set by the worker when playback fails; null on a normal stop. */
         @Volatile
@@ -123,6 +170,23 @@ class SpeakerReceiverService : Service() {
         /** Signals this run to stop and unblocks a blocking [AudioTrack.write]. */
         fun requestStop() {
             cancelled = true
+            try {
+                track.stop()
+            } catch (_: Throwable) {
+            }
+        }
+
+        /** Stops audible output immediately and tears down the run without ending the session. */
+        fun requestSuspend() {
+            suspendRequested = true
+            try {
+                track.pause()
+            } catch (_: Throwable) {
+            }
+            try {
+                track.flush()
+            } catch (_: Throwable) {
+            }
             try {
                 track.stop()
             } catch (_: Throwable) {
@@ -179,12 +243,16 @@ class SpeakerReceiverService : Service() {
     }
 
     private fun startReceiving(sourcePort: Int, repairPort: Int) {
-        if (activeRun != null || state == State.STARTING) return
+        if (activeRun != null || state == State.STARTING || state == State.PAUSED || state == State.SUSPENDED) return
 
+        this.sourcePort = sourcePort
+        this.repairPort = repairPort
+        clearPauseState()
+        clearFocusWaitState()
+        sessionStartElapsedMs = SystemClock.elapsedRealtime()
+        bytesTransferred = 0L
         setState(State.STARTING)
 
-        var receiver: RocAudioReceiver? = null
-        var track: AudioTrack? = null
         var run: PlaybackRun? = null
         var startError: String? = null
         try {
@@ -203,11 +271,45 @@ class SpeakerReceiverService : Service() {
 
             acquireLocks()
 
-            if (!requestAudioFocus()) {
+            if (requestAudioFocus() != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 startError = getString(R.string.error_audio_focus)
                 throw IllegalStateException("audio focus unavailable")
             }
 
+            val createdRun = createPlaybackRun(paused = false)
+            run = createdRun
+            activeRun = createdRun
+            createdRun.thread?.start()
+            setState(State.LISTENING)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to start receiving", t)
+            val partiallyStartedRun = run
+            if (partiallyStartedRun != null) {
+                activeRun = null
+                partiallyStartedRun.releaseResources()
+            }
+            releaseLocks()
+            abandonAudioFocus()
+            clearPauseState()
+            clearFocusWaitState()
+            resetSessionStats()
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Throwable) {
+            }
+            setState(
+                State.ERROR,
+                startError ?: getString(R.string.error_receive_start_failed)
+            )
+            stopSelf()
+        }
+    }
+
+    /** Creates the ROC receiver and AudioTrack pair; partial resources are cleaned up on failure. */
+    private fun createPlaybackRun(paused: Boolean): PlaybackRun {
+        var receiver: RocAudioReceiver? = null
+        var track: AudioTrack? = null
+        try {
             val createdReceiver = RocAudioReceiver(
                 sourcePort = sourcePort,
                 repairPort = repairPort
@@ -219,51 +321,34 @@ class SpeakerReceiverService : Service() {
             track = createdTrack
             createdTrack.play()
 
-            val startedRun = PlaybackRun(
+            val run = PlaybackRun(
                 createdReceiver,
                 createdTrack,
-                FloatArray(RocAudioReceiver.FRAME_FLOATS)
-            )
-            run = startedRun
-            startedRun.thread = Thread { runWorker(startedRun) }.apply {
+                FloatArray(RocAudioReceiver.FRAME_FLOATS),
+                FloatArray(RocAudioReceiver.FRAME_FLOATS * PAUSE_DRAIN_FRAMES)
+            ).apply {
+                this.paused = paused
+            }
+            run.thread = Thread { runWorker(run) }.apply {
                 name = "SpeakerReceiverAudioThread"
-                priority = Thread.MAX_PRIORITY
             }
-
-            activeRun = startedRun
-            startedRun.thread?.start()
-            setState(State.LISTENING)
+            receiver = null
+            track = null
+            return run
         } catch (t: Throwable) {
-            Log.e(TAG, "Failed to start receiving", t)
-            val partiallyStartedRun = run
-            if (partiallyStartedRun != null) {
-                activeRun = null
-                partiallyStartedRun.releaseResources()
-            } else {
-                try {
-                    track?.stop()
-                } catch (_: Throwable) {
-                }
-                try {
-                    track?.release()
-                } catch (_: Throwable) {
-                }
-                try {
-                    receiver?.close()
-                } catch (_: Throwable) {
-                }
-            }
-            releaseLocks()
-            abandonAudioFocus()
             try {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                track?.stop()
             } catch (_: Throwable) {
             }
-            setState(
-                State.ERROR,
-                startError ?: getString(R.string.error_receive_start_failed)
-            )
-            stopSelf()
+            try {
+                track?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                receiver?.close()
+            } catch (_: Throwable) {
+            }
+            throw t
         }
     }
 
@@ -278,8 +363,13 @@ class SpeakerReceiverService : Service() {
         }
 
         val frameBytes = RocAudioReceiver.FRAME_FLOATS * Float.SIZE_BYTES
-        val bufferBytes = maxOf(minBufferSize, frameBytes * 2)
+        val targetBytes = maxOf(minBufferSize, frameBytes * 2)
+        val bufferBytes = ((targetBytes + frameBytes - 1) / frameBytes) * frameBytes
 
+        // Use the default AudioTrack performance mode: ROC's 120 ms target latency,
+        // not the output buffer, absorbs network jitter. Low-latency mode selects the
+        // fast mixer path, which adds power and device-specific constraints without a
+        // useful latency benefit for this stream.
         return AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -296,29 +386,88 @@ class SpeakerReceiverService : Service() {
             )
             .setBufferSizeInBytes(bufferBytes)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
     }
 
     private fun runWorker(run: PlaybackRun) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val samples = run.buffer
-        val silence = FloatArray(samples.size)
         try {
-            while (!run.cancelled) {
-                run.receiver.readFloats(samples)
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Unable to set audio thread priority", t)
+            }
+            var outputPaused = false
+            var pauseDeadlineNanos = 0L
+            while (!run.cancelled && !run.suspendRequested) {
+                val wantPaused = run.paused
+                if (wantPaused != outputPaused) {
+                    if (wantPaused) {
+                        try {
+                            run.track.pause()
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            run.track.flush()
+                        } catch (_: Throwable) {
+                        }
+                        pauseDeadlineNanos = System.nanoTime()
+                    } else {
+                        try {
+                            run.track.flush()
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            run.track.play()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    outputPaused = wantPaused
+                }
 
-                val output = if (run.paused) silence else samples
+                if (outputPaused) {
+                    // Keep draining ROC at real-time pace so its queues stay fresh,
+                    // but discard audio and keep the output path paused. Larger,
+                    // deadline-paced drains reduce wakeups during an interruption
+                    // without letting the receiver queue drift.
+                    run.receiver.readFloats(run.pauseBuffer)
+                    bytesTransferred += run.pauseBuffer.size.toLong() * Float.SIZE_BYTES
+                    if (run.cancelled || run.suspendRequested) break
+                    if (run.paused) {
+                        pauseDeadlineNanos += PAUSE_DRAIN_INTERVAL_NANOS
+                        val remainingNanos = pauseDeadlineNanos - System.nanoTime()
+                        if (remainingNanos > 0) {
+                            try {
+                                Thread.sleep(
+                                    remainingNanos / 1_000_000L,
+                                    (remainingNanos % 1_000_000L).toInt()
+                                )
+                            } catch (e: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break
+                            }
+                        } else if (remainingNanos < -PAUSE_DRAIN_INTERVAL_NANOS) {
+                            pauseDeadlineNanos = System.nanoTime()
+                        }
+                    }
+                    continue
+                }
+
+                run.receiver.readFloats(samples)
+                bytesTransferred += samples.size.toLong() * Float.SIZE_BYTES
+                if (run.cancelled || run.suspendRequested) break
+                if (run.paused) continue
+
                 var offset = 0
-                while (offset < output.size && !run.cancelled) {
+                while (offset < samples.size && !run.cancelled) {
                     val written = run.track.write(
-                        output,
+                        samples,
                         offset,
-                        output.size - offset,
+                        samples.size - offset,
                         AudioTrack.WRITE_BLOCKING
                     )
                     if (written < 0) {
-                        if (!run.cancelled) {
+                        if (!run.cancelled && !run.suspendRequested) {
                             Log.e(TAG, "AudioTrack.write() failed with error $written")
                             run.failureMessage = getString(R.string.error_playback_failed)
                         }
@@ -333,25 +482,52 @@ class SpeakerReceiverService : Service() {
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Playback worker failed", t)
-            if (!run.cancelled) {
+            if (!run.cancelled && !run.suspendRequested) {
                 run.failureMessage = getString(R.string.error_receive_failed)
             }
         } finally {
+            val suspended = run.suspendRequested && !run.cancelled && run.failureMessage == null
             run.releaseResources()
-            mainExecutor.execute { finishRun(run) }
+            mainExecutor.execute { finishRun(run, suspended) }
         }
     }
 
-    private fun finishRun(run: PlaybackRun) {
+    private fun finishRun(run: PlaybackRun, suspended: Boolean) {
         if (activeRun !== run) return
         activeRun = null
+        val failure = run.failureMessage
+
+        if (waitingForFocusRegain && run.suspendRequested && failure == null) {
+            // Permanent focus loss: the pipeline is gone and locks are released.
+            // Keep the foreground service and wait for other playback to finish.
+            releaseLocks()
+            beginWaitingForFocusRegain()
+            return
+        }
+
+        if (suspended && state == State.PAUSED && failure == null) {
+            // Long transient pause: the receiver and track are gone and locks are
+            // released, but keep the foreground service and audio-focus request so
+            // playback can resume as soon as focus returns.
+            suspendedPaused = true
+            releaseLocks()
+            setState(State.SUSPENDED)
+            if (pendingResume) {
+                pendingResume = false
+                resumePlaybackAfterSuspension()
+            }
+            return
+        }
+
+        clearPauseState()
+        clearFocusWaitState()
+        resetSessionStats()
         releaseLocks()
         abandonAudioFocus()
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
         }
-        val failure = run.failureMessage
         if (failure != null) {
             setState(State.ERROR, failure)
         } else {
@@ -361,11 +537,14 @@ class SpeakerReceiverService : Service() {
     }
 
     private fun stopReceiving() {
+        clearPauseState()
+        clearFocusWaitState()
         val run = activeRun
         if (run != null) {
             setState(State.STOPPING)
             run.requestStop()
         } else {
+            resetSessionStats()
             releaseLocks()
             abandonAudioFocus()
             try {
@@ -377,54 +556,233 @@ class SpeakerReceiverService : Service() {
         }
     }
 
-    private fun requestAudioFocus(): Boolean {
+    private fun clearPauseState() {
+        mainHandler.removeCallbacks(suspendPausedRunnable)
+        suspendedPaused = false
+        pendingResume = false
+    }
+
+    private fun clearFocusWaitState() {
+        waitingForFocusRegain = false
+        focusGrantPending = false
+        unregisterPlaybackCallback()
+    }
+
+    private fun resetSessionStats() {
+        sessionStartElapsedMs = 0L
+        bytesTransferred = 0L
+    }
+
+    private fun schedulePauseSuspension() {
+        mainHandler.removeCallbacks(suspendPausedRunnable)
+        mainHandler.postDelayed(suspendPausedRunnable, PAUSE_SUSPEND_DELAY_MS)
+    }
+
+    private fun suspendPausedPlayback() {
+        if (state != State.PAUSED || suspendedPaused) return
+        val run = activeRun ?: return
+        run.suspendRequested = true
+    }
+
+    private fun beginWaitingForFocusRegain() {
+        if (!waitingForFocusRegain || state != State.SUSPENDED || activeRun != null) return
+        releaseLocks()
+        if (!playbackCallbackRegistered) {
+            // Mark registered before the call so an immediately delivered
+            // callback can safely unregister through the normal path.
+            playbackCallbackRegistered = true
+            try {
+                audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
+            } catch (t: Throwable) {
+                playbackCallbackRegistered = false
+                Log.w(TAG, "Unable to observe audio playback", t)
+            }
+        }
+        // Query once after Roclet's own AudioTrack has been released, in case the
+        // competing playback ended while the pipeline was tearing down.
+        val configs = try {
+            audioManager.getActivePlaybackConfigurations()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to query active audio playback", t)
+            return
+        }
+        if (configs.isEmpty()) {
+            tryResumeAfterFocusLoss()
+        }
+    }
+
+    private fun unregisterPlaybackCallback() {
+        if (!playbackCallbackRegistered) return
+        try {
+            audioManager.unregisterAudioPlaybackCallback(playbackCallback)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to unregister audio playback callback", t)
+        } finally {
+            playbackCallbackRegistered = false
+        }
+    }
+
+    private fun tryResumeAfterFocusLoss() {
+        if (!waitingForFocusRegain || state != State.SUSPENDED || activeRun != null) return
+        if (resumeInProgress || focusGrantPending) return
+
+        val result = try {
+            requestAudioFocus(acceptDelayedGain = true)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to request audio focus", t)
+            return
+        }
+
+        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            waitingForFocusRegain = false
+            unregisterPlaybackCallback()
+            resumePlaybackAfterSuspension()
+        }
+        // DELAYED waits for the focus listener's AUDIOFOCUS_GAIN callback.
+        // Any other result leaves the playback callback registered for a later change.
+    }
+
+    private fun resumePlaybackAfterSuspension() {
+        if (resumeInProgress) return
+        resumeInProgress = true
+        mainHandler.removeCallbacks(suspendPausedRunnable)
+        suspendedPaused = false
+        pendingResume = false
+        waitingForFocusRegain = false
+        focusGrantPending = false
+        unregisterPlaybackCallback()
+        var run: PlaybackRun? = null
+        try {
+            acquireLocks()
+            val createdRun = createPlaybackRun(paused = false)
+            run = createdRun
+            activeRun = createdRun
+            createdRun.thread?.start()
+            setState(State.LISTENING)
+            updatePausedNotification(false)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to resume receiving", t)
+            val partiallyStartedRun = run
+            if (partiallyStartedRun != null) {
+                activeRun = null
+                partiallyStartedRun.releaseResources()
+            }
+            clearPauseState()
+            clearFocusWaitState()
+            resetSessionStats()
+            releaseLocks()
+            abandonAudioFocus()
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Throwable) {
+            }
+            setState(State.ERROR, getString(R.string.error_receive_failed))
+            stopSelf()
+        } finally {
+            resumeInProgress = false
+        }
+    }
+
+    private fun requestAudioFocus(acceptDelayedGain: Boolean = false): Int {
+        abandonAudioFocus()
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
 
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        val builder = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(attributes)
             .setWillPauseWhenDucked(false)
             .setOnAudioFocusChangeListener(focusListener, Handler(Looper.getMainLooper()))
-            .build()
+        if (acceptDelayedGain) {
+            builder.setAcceptsDelayedFocusGain(true)
+        }
+        val request = builder.build()
 
         audioFocusRequest = request
         val result = audioManager.requestAudioFocus(request)
         hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        return hasAudioFocus
+        focusGrantPending = result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
+        return result
     }
 
     private fun abandonAudioFocus() {
         val request = audioFocusRequest
         audioFocusRequest = null
-        if (hasAudioFocus && request != null) {
+        if (request != null) {
             try {
                 audioManager.abandonAudioFocusRequest(request)
             } catch (_: Throwable) {
             }
         }
         hasAudioFocus = false
+        focusGrantPending = false
+    }
+
+    private fun handlePermanentFocusLoss() {
+        if (state == State.STOPPED || state == State.STARTING ||
+            state == State.STOPPING || state == State.ERROR
+        ) {
+            return
+        }
+        if (waitingForFocusRegain) return
+        if (state == State.SUSPENDED && !suspendedPaused) return
+
+        clearPauseState()
+        abandonAudioFocus()
+        waitingForFocusRegain = true
+        setState(State.SUSPENDED)
+        updatePausedNotification(true)
+
+        val run = activeRun
+        if (run != null) {
+            run.requestSuspend()
+        } else {
+            releaseLocks()
+            beginWaitingForFocusRegain()
+        }
     }
 
     private fun handleAudioFocusChange(change: Int) {
         when (change) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 setTrackVolume(1f)
+                if (waitingForFocusRegain) {
+                    if (focusGrantPending) {
+                        hasAudioFocus = true
+                        focusGrantPending = false
+                        resumePlaybackAfterSuspension()
+                    }
+                    return
+                }
+                mainHandler.removeCallbacks(suspendPausedRunnable)
+                if (suspendedPaused) {
+                    resumePlaybackAfterSuspension()
+                    return
+                }
                 val run = activeRun
                 if (run != null && state == State.PAUSED) {
-                    run.paused = false
-                    setState(State.LISTENING)
+                    if (run.suspendRequested) {
+                        // The worker is already tearing down for a long pause;
+                        // resume as soon as its cleanup finishes.
+                        pendingResume = true
+                    } else {
+                        run.paused = false
+                        setState(State.LISTENING)
+                        updatePausedNotification(false)
+                    }
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
-                stopReceiving()
+                handlePermanentFocusLoss()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 val run = activeRun
                 if (run != null && state == State.LISTENING) {
                     run.paused = true
                     setState(State.PAUSED)
+                    updatePausedNotification(true)
+                    schedulePauseSuspension()
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -441,37 +799,17 @@ class SpeakerReceiverService : Service() {
     }
 
     private fun acquireLocks() {
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "RocletSpeaker::WakeLock"
-        ).apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        wifiLock = wifiManager.createWifiLock(
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+        val activeLocks = locks ?: AudioStreamLocks(
+            applicationContext,
+            "RocletSpeaker::WakeLock",
             "RocletSpeaker::WifiLock"
-        ).apply {
-            setReferenceCounted(false)
-            acquire()
-        }
+        ).also { locks = it }
+        activeLocks.acquire()
     }
 
     private fun releaseLocks() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Throwable) {
-        }
-        wakeLock = null
-
-        try {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        } catch (_: Throwable) {
-        }
-        wifiLock = null
+        locks?.release()
+        locks = null
     }
 
     private fun createNotificationChannel() {
@@ -488,7 +826,7 @@ class SpeakerReceiverService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(paused: Boolean = false): Notification {
         val stopIntent = Intent(this, SpeakerReceiverService::class.java).apply {
             putExtra(EXTRA_ACTION, ACTION_STOP)
         }
@@ -498,10 +836,24 @@ class SpeakerReceiverService : Service() {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val openPending = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_speaker_text))
+            .setContentText(
+                getString(
+                    if (paused) R.string.notification_speaker_paused
+                    else R.string.notification_speaker_text
+                )
+            )
+            .setContentIntent(openPending)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .addAction(
@@ -510,6 +862,14 @@ class SpeakerReceiverService : Service() {
                 stopPending
             )
             .build()
+    }
+
+    private fun updatePausedNotification(paused: Boolean) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification(paused))
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onDestroy() {
@@ -527,5 +887,10 @@ class SpeakerReceiverService : Service() {
         private const val CHANNEL_ID = "roc_speaker_channel"
         private const val TAG = "SpeakerReceiverService"
         private const val DUCK_VOLUME = 0.2f
+        /** Pause time before releasing the receiver and locks during a long interruption. */
+        private const val PAUSE_SUSPEND_DELAY_MS = 30_000L
+        /** Size of the drain buffer used while paused, in 10 ms frames. */
+        private const val PAUSE_DRAIN_FRAMES = 4
+        private const val PAUSE_DRAIN_INTERVAL_NANOS = PAUSE_DRAIN_FRAMES * 10_000_000L
     }
 }

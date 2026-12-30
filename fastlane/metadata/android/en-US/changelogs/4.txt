@@ -1,0 +1,6 @@
+Improved speaker playback and added session statistics.
+
+- Speaker playback now resumes automatically after another app finishes playing audio, while keeping the listening session alive.
+- Long speaker interruptions release audio and network resources to save battery.
+- Added a statistics panel for status, session time, audio format, and sent/received data.
+- Improved background reliability and power use in both modes.

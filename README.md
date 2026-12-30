@@ -95,11 +95,17 @@ jitter but cannot go below the sender's packet and FEC buffering.
 - Tap the microphone button to start streaming or listening. In Microphone mode,
   allow microphone access when asked. On Android 13 and newer, allow
   notifications so the foreground notification can appear.
-- The status line shows *Starting*, *Streaming*/*Listening*, *Paused*, or
-  *Stopped*. Tap the button again, or use **Stop** in the notification, to stop.
+- The status line shows *Starting*, *Streaming*/*Listening*, *Paused*,
+  *Suspended*, or *Stopped*. Tap the button again, or use **Stop** in the
+  notification, to stop.
+- A compact panel shows the current session status, elapsed time, audio format,
+  and sent/received audio data.
 - Streaming and playback continue while the screen is off or the app is in the
-  background. Speaker mode pauses on transient audio-focus loss and stops when
-  another app takes audio output permanently.
+  background. Speaker mode pauses on transient audio-focus loss; if an
+  interruption lasts longer than 30 seconds, or another app takes audio output
+  permanently, it suspends and releases the audio pipeline and power locks while
+  keeping the notification alive. It resumes automatically when audio focus is
+  available again.
 
 ## Building
 
@@ -115,12 +121,20 @@ Then build the app with the Gradle wrapper:
 ```sh
 ./gradlew :app:assembleDebug
 ./gradlew :app:assembleRelease
+./gradlew :app:testDebugUnitTest
 ```
 
 You need JDK 17+, Android SDK platform/build-tools 36, and Android NDK
 `21.1.6352462`. Release builds are signed only when a signing-properties file is
 present; otherwise they produce an unsigned APK. See
 [`scripts/native/README.md`](scripts/native/README.md) for native build details.
+
+For a reproducible local environment, `.dev/scripts/setup.sh` downloads pinned
+JDK, Android SDK packages, NDK, CMake, Ragel, and SCons into `.dev/`; generated
+toolchains, caches, and downloads there are gitignored. `.dev/scripts/build.sh`,
+`test.sh`, and `verify-release.sh` wrap the native/app build, tests, and release
+checks; see [`.dev/README.md`](.dev/README.md) for details. These helper scripts
+are optional and do not change the normal Gradle/F-Droid build path.
 
 ## Privacy
 

@@ -11,11 +11,11 @@ import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
-import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.CopyOnWriteArrayList
@@ -42,10 +42,15 @@ class MicSenderService : Service() {
     @Volatile
     private var lastError: String? = null
 
+    @Volatile
+    private var sessionStartElapsedMs = 0L
+
+    @Volatile
+    private var bytesTransferred = 0L
+
     private val stateListeners = CopyOnWriteArrayList<StateListener>()
 
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    private var locks: AudioStreamLocks? = null
 
     inner class LocalBinder : Binder() {
         val isRunning: Boolean
@@ -56,6 +61,12 @@ class MicSenderService : Service() {
 
         val lastError: String?
             get() = this@MicSenderService.lastError
+
+        val sessionStartElapsedMs: Long
+            get() = this@MicSenderService.sessionStartElapsedMs
+
+        val bytesTransferred: Long
+            get() = this@MicSenderService.bytesTransferred
 
         fun addStateListener(listener: StateListener) {
             if (!stateListeners.contains(listener)) {
@@ -152,13 +163,14 @@ class MicSenderService : Service() {
     private fun startStreaming(ip: String, sourcePort: Int, repairPort: Int) {
         if (activeRun != null) return
 
+        sessionStartElapsedMs = SystemClock.elapsedRealtime()
+        bytesTransferred = 0L
         setState(State.STARTING)
 
         var record: AudioRecord? = null
         var sender: RocAudioSender? = null
         var run: StreamingRun? = null
         try {
-            acquireLocks()
             createNotificationChannel()
             val notification = buildNotification()
 
@@ -172,17 +184,27 @@ class MicSenderService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
 
+            acquireLocks()
+
             val sampleRate = 44100
             val channelConfig = AudioFormat.CHANNEL_IN_MONO
             val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-            val minBufSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat).coerceAtLeast(2048)
+            val minBufSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+            if (minBufSize <= 0) {
+                throw IllegalStateException("invalid AudioRecord buffer size: $minBufSize")
+            }
+            // One read chunk is minBufSize samples of 16-bit audio. Give AudioRecord
+            // two chunks of internal buffer so a brief scheduling delay on a slow
+            // device does not overrun capture, without adding playback latency.
+            val chunkBytes = minBufSize * Short.SIZE_BYTES
+            val recordBufferBytes = maxOf(minBufSize * 2, chunkBytes * 2)
 
             val createdRecord = AudioRecord(
                 MediaRecorder.AudioSource.MIC,
                 sampleRate,
                 channelConfig,
                 audioFormat,
-                minBufSize * 2
+                recordBufferBytes
             )
             record = createdRecord
 
@@ -196,7 +218,6 @@ class MicSenderService : Service() {
             run = startedRun
             startedRun.thread = Thread { runWorker(startedRun) }.apply {
                 name = "MicSenderAudioThread"
-                priority = Thread.MAX_PRIORITY
             }
 
             activeRun = startedRun
@@ -219,6 +240,7 @@ class MicSenderService : Service() {
                 }
             }
             releaseLocks()
+            resetSessionStats()
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } catch (_: Throwable) {
@@ -232,40 +254,42 @@ class MicSenderService : Service() {
         val record = run.record
         val sender = run.sender
         try {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Unable to set audio thread priority", t)
+            }
             val shortBuf = ShortArray(run.bufferSamples)
             val stereoBuf = FloatArray(run.bufferSamples * 2)
-            while (!run.cancelled) {
-                val readSamples = record.read(shortBuf, 0, shortBuf.size)
-                when {
-                    readSamples > 0 -> {
-                        for (i in 0 until readSamples) {
-                            val f = shortBuf[i] / 32768.0f
-                            stereoBuf[i * 2] = f
-                            stereoBuf[i * 2 + 1] = f
+            loop@ while (!run.cancelled) {
+                // Fill the whole read chunk so the conversion buffer can be reused
+                // without allocating a trimmed copy on partial reads.
+                var filled = 0
+                while (filled < shortBuf.size) {
+                    if (run.cancelled) break@loop
+                    val readSamples = record.read(shortBuf, filled, shortBuf.size - filled)
+                    when {
+                        readSamples > 0 -> filled += readSamples
+                        readSamples < 0 -> {
+                            if (!run.cancelled) {
+                                Log.e(TAG, "AudioRecord.read() failed with error $readSamples")
+                                run.failureMessage = getString(R.string.error_capture_failed)
+                            }
+                            break@loop
                         }
-                        val samples = if (readSamples == run.bufferSamples) {
-                            stereoBuf
-                        } else {
-                            stereoBuf.copyOf(readSamples * 2)
-                        }
-                        sender.sendFloats(samples)
-                    }
-                    readSamples < 0 -> {
-                        if (!run.cancelled) {
-                            Log.e(TAG, "AudioRecord.read() failed with error $readSamples")
-                            run.failureMessage = getString(R.string.error_capture_failed)
-                        }
-                        break
-                    }
-                    else -> {
-                        try {
-                            Thread.sleep(ZERO_READ_DELAY_MS)
-                        } catch (e: InterruptedException) {
-                            Thread.currentThread().interrupt()
-                            break
+                        else -> {
+                            try {
+                                Thread.sleep(ZERO_READ_DELAY_MS)
+                            } catch (e: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break@loop
+                            }
                         }
                     }
                 }
+                pcm16ToStereoFloat(shortBuf, stereoBuf)
+                sender.sendFloats(stereoBuf)
+                bytesTransferred += stereoBuf.size.toLong() * Float.SIZE_BYTES
             }
         } catch (e: Exception) {
             Log.e(TAG, "Audio worker failed", e)
@@ -281,6 +305,7 @@ class MicSenderService : Service() {
     private fun finishRun(run: StreamingRun) {
         if (activeRun !== run) return
         activeRun = null
+        resetSessionStats()
         releaseLocks()
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -301,6 +326,7 @@ class MicSenderService : Service() {
             setState(State.STOPPING)
             run.requestStop()
         } else {
+            resetSessionStats()
             releaseLocks()
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -311,32 +337,23 @@ class MicSenderService : Service() {
         }
     }
 
-    private fun acquireLocks() {
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RocMicSender::WakeLock").apply {
-            setReferenceCounted(false)
-            acquire(10 * 60 * 1000L)
-        }
+    private fun resetSessionStats() {
+        sessionStartElapsedMs = 0L
+        bytesTransferred = 0L
+    }
 
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RocMicSender::WifiLock").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
+    private fun acquireLocks() {
+        val activeLocks = locks ?: AudioStreamLocks(
+            applicationContext,
+            "RocMicSender::WakeLock",
+            "RocMicSender::WifiLock"
+        ).also { locks = it }
+        activeLocks.acquire()
     }
 
     private fun releaseLocks() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Throwable) {
-        }
-        wakeLock = null
-
-        try {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        } catch (_: Throwable) {
-        }
-        wifiLock = null
+        locks?.release()
+        locks = null
     }
 
     private fun createNotificationChannel() {
@@ -365,10 +382,19 @@ class MicSenderService : Service() {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val openPending = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(getString(R.string.notification_text))
+            .setContentIntent(openPending)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.stop), stopPending)
