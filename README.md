@@ -13,9 +13,7 @@ wireless speaker for a Roc sender running on a PC.
 ## Screenshots
 
 <p align="center">
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/Screenshot_20261019_043238_Roclet.jpg" width="30%" alt="Roclet screenshot 1" />
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/Screenshot_20261019_043244_Roclet.jpg" width="30%" alt="Roclet screenshot 2" />
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/Screenshot_20261019_043252_Roclet.jpg" width="30%" alt="Roclet screenshot 3" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/Screenshot_20261231_001739_Roclet.jpg" width="45%" alt="Roclet speaker mode listening with session statistics" />
 </p>
 
 ## How it works
